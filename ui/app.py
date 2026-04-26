@@ -33,6 +33,9 @@ class KnowledgeBaseApp:
         self.last_search_timings = {}  # 上次检索耗时记录
         self.last_llm_result = None  # 上次LLM生成结果
 
+        # 启动时立即加载所有模型
+        self.initialize_models()
+
     def initialize_models(self):
         """初始化所有模型（懒加载）"""
         if self.is_initialized:
@@ -68,7 +71,9 @@ class KnowledgeBaseApp:
                 api_model="qwen3.6-flash",  # 使用轻量级flash模型
                 local_model="qwen/Qwen2.5-0.5B-Instruct"
             )
-            print("[初始化] LLM生成器初始化成功（本地模型模式，延迟加载）")
+            # 启动时立即预加载模型，避免首次检索时加载
+            self.llm_generator.preload()
+            print("[初始化] LLM生成器初始化成功（本地模型模式，已预加载）")
         except Exception as e:
             print(f"[初始化] LLM生成器初始化失败: {e}")
             self.llm_generator = None
@@ -207,8 +212,8 @@ class KnowledgeBaseApp:
         if not candidates:
             return "❌ 未找到相关结果", ""
 
-        # 2. 精排Top-5
-        results, rerank_time = self.reranker.rerank(query, candidates, top_k=5)
+        # 2. 精排Top-3
+        results, rerank_time = self.reranker.rerank(query, candidates, top_k=3)
 
         total_time = time.time() - t_total
 
@@ -225,7 +230,7 @@ class KnowledgeBaseApp:
         result_text = self._format_search_results(results)
         timing_text = self._format_search_timings()
 
-        print(f"[检索] 完成，总耗时 {total_time:.3f}秒")
+        print(f"[检索] 完成，Top-3，总耗时 {total_time:.3f}秒")
         print("=" * 60)
 
         return result_text, timing_text, results  # 返回results供LLM使用
@@ -282,6 +287,8 @@ class KnowledgeBaseApp:
             print(f"[LLM] 输入token: {llm_result['input_tokens']}, 输出token: {llm_result['output_tokens']}")
             if self.llm_generator.device == "cuda":
                 print(f"[LLM] GPU显存: {llm_result.get('gpu_memory_mb', 0):.2f} MB")
+            elif self.llm_generator.device == "mps":
+                print(f"[LLM] 运行设备: Apple Silicon GPU (MPS)")
             elif self.llm_generator.device == "api":
                 first_token = llm_result.get('first_token_time')
                 first_token_str = f"{first_token:.2f}s" if first_token else "N/A"
@@ -290,15 +297,15 @@ class KnowledgeBaseApp:
 
             # 更新timing_text添加LLM耗时
             mode_label = "API LLM" if use_api_llm else "本地LLM"
-            timing_text += f"\n  🤖 {mode_label}:  {llm_time*1000:.1f} ms"
+            timing_text += f"\n  🤖 {mode_label}:  {llm_time:.3f} 秒"
             if not use_api_llm and api_time != llm_time:
-                timing_text += f" (API: {api_time*1000:.1f}ms)"
+                timing_text += f" (API: {api_time:.3f}秒)"
             timing_text += f"\n  📝 Tokens:      输入{llm_result['input_tokens']} / 输出{llm_result['output_tokens']}"
 
             # 更新总耗时
             total_with_llm = self.last_search_timings['total'] + llm_time
             timing_text += f"\n" + "-" * 40
-            timing_text += f"\n  ⏱️ 完整流程:   {total_with_llm*1000:.1f} ms (检索+LLM)"
+            timing_text += f"\n  ⏱️ 完整流程:   {total_with_llm:.3f} 秒 (检索+LLM)"
 
             return result_text, timing_text, llm_answer
 
@@ -312,7 +319,7 @@ class KnowledgeBaseApp:
     def _format_search_results(self, results: list) -> str:
         """格式化检索结果"""
         lines = []
-        lines.append("🔍 检索结果 Top-5")
+        lines.append("🔍 检索结果 Top-3")
         lines.append("=" * 60)
 
         for i, r in enumerate(results, 1):
@@ -333,12 +340,12 @@ class KnowledgeBaseApp:
         lines = []
         lines.append("⏱️ 检索耗时明细")
         lines.append("-" * 40)
-        lines.append(f"  🔍 BM25召回:     {t['bm25']*1000:.1f} ms")
-        lines.append(f"  🔍 FAISS语义检索: {t['faiss']*1000:.1f} ms")
-        lines.append(f"  📊 检索小计:     {t['retrieve_total']*1000:.1f} ms")
-        lines.append(f"  🎯 精排(Rerank): {t['rerank']*1000:.1f} ms")
+        lines.append(f"  🔍 BM25召回:     {t['bm25']:.3f} 秒")
+        lines.append(f"  🔍 FAISS语义检索: {t['faiss']:.3f} 秒")
+        lines.append(f"  📊 检索小计:     {t['retrieve_total']:.3f} 秒")
+        lines.append(f"  🎯 精排(Rerank): {t['rerank']:.3f} 秒")
         lines.append("-" * 40)
-        lines.append(f"  ⏱️ 总耗时:       {t['total']*1000:.1f} ms")
+        lines.append(f"  ⏱️ 总耗时:       {t['total']:.3f} 秒")
 
         return "\n".join(lines)
 
@@ -353,7 +360,7 @@ def create_ui():
         gr.Markdown("""
         # 📚 小型中文知识库 (RAG系统)
         ### 基于 BM25 + FAISS-GPU + BGE-Reranker + Qwen-LLM 的智能问答系统
-        > 支持 .txt .md .pdf 格式 | 检索 + LLM生成 | 模型运行在 GPU (CUDA 12.6)
+        > 支持 .txt .md .pdf 格式 | 检索 + LLM生成 | 模型运行在 GPU (CUDA/MPS)
         """)
 
         with gr.Tab("📂 文档索引"):
@@ -417,7 +424,7 @@ def create_ui():
             with gr.Row():
                 with gr.Column(scale=3):
                     search_results = gr.Textbox(
-                        label="📄 参考文档（检索结果Top-5）",
+                        label="📄 参考文档（检索结果Top-3）",
                         lines=20,
                         max_lines=30,
                         autoscroll=False
@@ -444,24 +451,33 @@ def create_ui():
 
         with gr.Tab("ℹ️ 系统信息"):
             import torch
+            import platform
             try:
-                if torch.cuda.is_available():
+                if torch.backends.mps.is_available():
+                    # macOS MPS
+                    gpu_info = (
+                        f"- **GPU加速**: ✅ Apple Silicon (MPS)\n"
+                        f"- **设备**: {platform.processor()}\n"
+                        f"- **系统**: macOS\n"
+                        f"- **说明**: MPS用于Embedding/Rerank/LLM，FAISS使用CPU"
+                    )
+                elif torch.cuda.is_available():
                     gpu_name = torch.cuda.get_device_name(0)
                     gpu_mem = torch.cuda.get_device_properties(0).total_memory / 1024**3
-                    cuda_info = (
-                        f"- **CUDA可用**: ✅ 是\n"
+                    gpu_info = (
+                        f"- **GPU加速**: ✅ NVIDIA CUDA\n"
                         f"- **CUDA版本**: {torch.version.cuda}\n"
                         f"- **GPU**: {gpu_name}\n"
                         f"- **GPU显存**: {gpu_mem:.1f} GB (总计)"
                     )
                 else:
-                    cuda_info = (
-                        f"- **CUDA可用**: ❌ 否\n"
-                        f"- **注意**: 当前PyTorch未启用CUDA支持，模型将在CPU上运行\n"
-                        f"- **建议**: 安装CUDA版PyTorch: `pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu126`"
+                    gpu_info = (
+                        f"- **GPU加速**: ❌ 不可用\n"
+                        f"- **注意**: 模型将在CPU上运行\n"
+                        f"- **建议**: 安装GPU版PyTorch以获得更好性能"
                     )
             except Exception as e:
-                cuda_info = f"- **CUDA检测出错**: {e}"
+                gpu_info = f"- **GPU检测出错**: {e}"
 
             # 获取LLM信息
             llm_info = "未加载"
@@ -479,7 +495,7 @@ def create_ui():
             gr.Markdown(f"""
             ### 系统配置
             - **PyTorch版本**: {torch.__version__}
-            {cuda_info}
+            {gpu_info}
 
             ### 模型配置
             - **Embedding模型**: AI-ModelScope/m3e-small (512维)

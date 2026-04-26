@@ -1,5 +1,8 @@
-"""索引构建器 - FAISS-GPU + BM25（jieba中文分词）"""
+"""索引构建器 - FAISS + BM25（jieba中文分词）
+支持CUDA (NVIDIA) 和 MPS (Apple Silicon)
+"""
 import os
+import platform
 import pickle
 import time
 import jieba
@@ -12,7 +15,9 @@ import torch
 
 
 class IndexBuilder:
-    """构建和管理FAISS-GPU向量索引与BM25倒排索引"""
+    """构建和管理FAISS向量索引与BM25倒排索引
+    自动检测GPU: MPS (macOS) > CUDA (NVIDIA) > CPU
+    """
 
     def __init__(self, embedding_model, dim: int = 512):
         """
@@ -89,28 +94,38 @@ class IndexBuilder:
         return timings
 
     def _build_faiss_gpu_index(self, embeddings: np.ndarray):
-        """构建FAISS-GPU索引"""
+        """构建FAISS索引（自动选择GPU/CPU）"""
         # 确保数据是float32
         embeddings = embeddings.astype('float32')
+        n_samples = len(embeddings)
 
-        # 创建CPU索引（IVF更省显存，适合小数据集）
-        nlist = min(100, max(1, len(embeddings) // 10))  # 聚类中心数
-        quantizer = faiss.IndexFlatIP(self.dim)  # 内积（余弦相似度，因为已归一化）
-        cpu_index = faiss.IndexIVFFlat(quantizer, self.dim, nlist, faiss.METRIC_INNER_PRODUCT)
+        # 小数据量使用精确搜索（避免IVF训练警告和潜在崩溃）
+        if n_samples < 1000:
+            print(f"[IndexBuilder] 数据量较小({n_samples})，使用精确索引(IndexFlatIP)")
+            cpu_index = faiss.IndexFlatIP(self.dim)
+            cpu_index.add(embeddings)
+        else:
+            # 大数据量使用IVF加速
+            nlist = min(100, max(4, int(n_samples ** 0.5)))  # sqrt(N) 经验值
+            print(f"[IndexBuilder] 数据量{n_samples}，使用IVF索引(nlist={nlist})")
+            quantizer = faiss.IndexFlatIP(self.dim)
+            cpu_index = faiss.IndexIVFFlat(quantizer, self.dim, nlist, faiss.METRIC_INNER_PRODUCT)
+            cpu_index.train(embeddings)
+            cpu_index.add(embeddings)
 
-        # 训练索引
-        cpu_index.train(embeddings)
-        cpu_index.add(embeddings)
-
-        # 将索引移到GPU
-        if torch.cuda.is_available():
+        # 尝试将索引移到GPU（仅NVIDIA CUDA，macOS MPS不支持FAISS-GPU）
+        if torch.cuda.is_available() and platform.system() != "Darwin":
             res = faiss.StandardGpuResources()
             # 使用Flat存储更省显存
             self.faiss_gpu_index = faiss.index_cpu_to_gpu(res, 0, cpu_index)
-            print(f"[IndexBuilder] FAISS索引已移至GPU")
+            print(f"[IndexBuilder] FAISS索引已移至CUDA GPU")
+        elif torch.backends.mps.is_available():
+            # macOS MPS不支持FAISS-GPU，使用CPU索引但保持MPS用于embedding
+            self.faiss_gpu_index = cpu_index
+            print(f"[IndexBuilder] macOS MPS环境，FAISS使用CPU（embedding使用MPS GPU）")
         else:
             self.faiss_gpu_index = cpu_index
-            print(f"[IndexBuilder] CUDA不可用，使用CPU版FAISS")
+            print(f"[IndexBuilder] 未检测到CUDA GPU，使用CPU版FAISS")
 
         self.faiss_index = cpu_index  # 保留CPU副本用于保存
 
@@ -148,11 +163,15 @@ class IndexBuilder:
         # 加载FAISS索引
         self.faiss_index = faiss.read_index(faiss_path)
 
-        # 移到GPU
-        if torch.cuda.is_available():
+        # 尝试移到GPU（仅NVIDIA CUDA，macOS MPS不支持FAISS-GPU）
+        if torch.cuda.is_available() and platform.system() != "Darwin":
             res = faiss.StandardGpuResources()
             self.faiss_gpu_index = faiss.index_cpu_to_gpu(res, 0, self.faiss_index)
-            print(f"[IndexBuilder] FAISS索引已加载并移至GPU")
+            print(f"[IndexBuilder] FAISS索引已加载并移至CUDA GPU")
+        elif torch.backends.mps.is_available():
+            # macOS MPS不支持FAISS-GPU
+            self.faiss_gpu_index = self.faiss_index
+            print(f"[IndexBuilder] macOS MPS环境，FAISS索引使用CPU")
         else:
             self.faiss_gpu_index = self.faiss_index
 

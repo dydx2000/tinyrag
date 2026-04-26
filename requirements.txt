@@ -1,12 +1,26 @@
-# 核心依赖 - 适配CUDA 12.6
+# ============================================================
+# Windows (CUDA) 依赖文件
+# 适用于 NVIDIA GPU
+# ============================================================
+
+# 注意: PyTorch 和 FAISS-GPU 需要通过 conda 安装
+# 安装命令:
+#   conda install pytorch torchvision torchaudio pytorch-cuda=12.4 -c pytorch -c nvidia
+#   conda install -c pytorch -c nvidia faiss-gpu
+
+# 核心依赖
 torch>=2.5.1
 transformers>=4.43.0
 sentence-transformers>=2.7.0
 
-# 注意：faiss-gpu 在 Windows 上无法通过 pip 安装
-# 请使用 conda 安装: conda install -y faiss-gpu
-# 详见 README.md 安装说明
+# FAISS-GPU 必须通过 conda 安装
+# pip 安装命令: pip install faiss-gpu 会失败
+# 正确命令: conda install -c pytorch -c nvidia faiss-gpu
 
+# 向量检索备选 (如果GPU版安装失败)
+# faiss-cpu>=1.7.4
+
+# 文本处理
 rank-bm25>=0.2.2
 jieba>=0.42.1
 
@@ -14,7 +28,7 @@ jieba>=0.42.1
 pymupdf>=1.24.12
 markdown>=3.4.0
 
-# 模型下载（无需HF Token，从ModelScope下载）
+# 模型下载（从ModelScope下载，无需HF Token）
 modelscope>=1.9.0
 accelerate>=0.30.0
 
